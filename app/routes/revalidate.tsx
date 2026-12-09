@@ -194,8 +194,8 @@ export default function RevalidatePage({ loaderData }: Route.ComponentProps) {
             </h2>
             <p className="mt-1 mb-0 text-xs text-[var(--ink-secondary)]">
               {isZh
-                ? '按路径刷新 /revalidate 时会自动联动清理 /revalidate.data；开启自动探测即可在下方立即看到 X-ESA-Cache: MISS 与新快照 ID。'
-                : 'Invalidating path /revalidate automatically co-invalidates /revalidate.data; auto-probe verifies X-ESA-Cache: MISS and the new Snapshot ID.'}
+                ? '按路径刷新 /revalidate 时会自动联动清理 /revalidate.data；开启自动探测即可在下方立即看到新快照 ID 与 Age 重置。'
+                : 'Invalidating path /revalidate automatically co-invalidates /revalidate.data; auto-probe verifies the new Snapshot ID and refreshed Age.'}
             </p>
           </div>
           <div className="flex items-center gap-2.5">
