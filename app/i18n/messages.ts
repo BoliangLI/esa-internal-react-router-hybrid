@@ -114,7 +114,7 @@ const en = {
     'Refreshing within 10s hits PCG L2 (X-ESA-Cache: HIT). Invalidating tag "isr-demo" or path "/isr" via POST /__esa_revalidate automatically evicts both /isr and its Single Fetch companion /isr.data.',
   'isr.inspectorHeading': 'Live Cache Response Headers Inspector',
   'isr.inspectorSubtitle':
-    'Sends an anonymous GET request to this route (no-store, credentials: omit) and prints live caching headers here and in DevTools Console.',
+    'Sends a same-origin GET request to this route (no-store) and prints live caching headers here and in DevTools Console.',
   'isr.inspectorProbeButton': 'Probe Headers',
   'isr.inspectorProbing': 'Probing…',
   'isr.inspectorClear': 'Clear',
@@ -301,7 +301,7 @@ const zh: Record<MessageKey, string> = {
     '10 秒内刷新将命中 PCG L2 缓存（X-ESA-Cache: HIT）。通过 POST /__esa_revalidate 按 tag "isr-demo" 或 path "/isr" 失效时，/isr 与伴生 Single Fetch 路由 /isr.data 会同步失效。',
   'isr.inspectorHeading': '实时缓存响应头探测面板',
   'isr.inspectorSubtitle':
-    '向当前路由发起匿名 GET 请求（no-store，不携带 Cookie），在页面与浏览器 Console 中实时打印缓存相关响应头。',
+    '向当前路由发起同源 GET 请求（no-store），在页面与浏览器 Console 中实时打印缓存相关响应头。',
   'isr.inspectorProbeButton': '重新探测响应头',
   'isr.inspectorProbing': '探测中…',
   'isr.inspectorClear': '清空记录',
