@@ -11,7 +11,7 @@
     "typecheck": "react-router typegen && tsc --noEmit"
   },
   "dependencies": {
-    "@alicloud-esa/functions": "^0.1.0",
+    "@alicloud-esa/functions": "^0.1.1-beta.0",
     "@react-router/node": "^8.5.3",
     "isbot": "^5.1.25",
     "react": "^19.3.1",
