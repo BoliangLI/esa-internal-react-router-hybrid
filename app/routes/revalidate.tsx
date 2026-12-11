@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { useState } from 'react';
-import { data } from 'react-router';
+import { useCallback, useState } from 'react';
+import { Link, data } from 'react-router';
 import { ElapsedClock } from '../components/ElapsedClock';
 import { IsrHeadersInspector } from '../components/IsrHeadersInspector';
 import { useLocale } from '../i18n/LocaleProvider';
@@ -8,17 +8,16 @@ import type { Route } from './+types/revalidate';
 
 const REVALIDATE_SECONDS = 60;
 const STALE_WINDOW_SECONDS = 120;
-const DEMO_TAG = 'revalidate-demo';
-const DEMO_PATH = '/revalidate';
+const HUB_TAGS = 'revalidate-demo, rev-shared, rev-hub';
 
 const ISR_HEADERS = {
   'CDN-Cache-Control': `public, max-age=${REVALIDATE_SECONDS}, stale-while-revalidate=${STALE_WINDOW_SECONDS}`,
   'Cache-Control': `public, max-age=0, s-maxage=${REVALIDATE_SECONDS}, stale-while-revalidate=${STALE_WINDOW_SECONDS}`,
-  'Cache-Tag': DEMO_TAG,
+  'Cache-Tag': HUB_TAGS,
 };
 
 export function meta() {
-  return [{ title: 'Revalidate · ESA React Router Hybrid Rendering Template' }];
+  return [{ title: 'Revalidate · Complex Multi-Node ISR Matrix (React Router)' }];
 }
 
 export async function loader() {
@@ -28,7 +27,7 @@ export async function loader() {
       generationId: randomUUID().slice(0, 8),
       ttlSeconds: REVALIDATE_SECONDS,
       swrSeconds: STALE_WINDOW_SECONDS,
-      tag: DEMO_TAG,
+      tag: HUB_TAGS,
     },
     { headers: ISR_HEADERS }
   );
@@ -49,6 +48,36 @@ interface ActionRecord {
   payload: unknown;
 }
 
+interface MatrixNodeDef {
+  id: string;
+  label: string;
+  url: string;
+  kind: 'html' | 'json';
+  tags: string;
+}
+
+interface MatrixSnapshot {
+  status: number;
+  generationId: string | null;
+  cacheStatus: string | null;
+  age: string | null;
+  changed: boolean | null;
+}
+
+const MATRIX_NODES: MatrixNodeDef[] = [
+  { id: 'hub', label: 'Hub Page', url: '/revalidate', kind: 'html', tags: HUB_TAGS },
+  { id: 'alpha', label: 'Detail Alpha', url: '/revalidate/alpha', kind: 'html', tags: 'rev-shared, rev-group-a, rev-item-alpha, rev-qs' },
+  { id: 'alpha-qs1', label: 'Alpha (?tab=summary)', url: '/revalidate/alpha?tab=summary&v=1', kind: 'html', tags: 'rev-shared, rev-group-a, rev-item-alpha, rev-qs' },
+  { id: 'alpha-qs2', label: 'Alpha (?tab=detail)', url: '/revalidate/alpha?tab=detail&v=2', kind: 'html', tags: 'rev-shared, rev-group-a, rev-item-alpha, rev-qs' },
+  { id: 'beta', label: 'Detail Beta', url: '/revalidate/beta', kind: 'html', tags: 'rev-shared, rev-group-b, rev-item-beta' },
+  { id: 'control', label: 'Control Page', url: '/revalidate/control', kind: 'html', tags: 'rev-control (isolated)' },
+  { id: 'feed-catalog', label: 'Feed Catalog', url: '/api/revalidate-feed/catalog', kind: 'json', tags: 'rev-shared, rev-group-a, rev-data' },
+  { id: 'feed-pricing', label: 'Feed Pricing', url: '/api/revalidate-feed/pricing', kind: 'json', tags: 'rev-shared, rev-group-b, rev-data' },
+  { id: 'feed-qs-cn', label: 'Feed Query (cn)', url: '/api/revalidate-feed/query?region=cn&v=1', kind: 'json', tags: 'rev-shared, rev-qs, rev-data' },
+  { id: 'feed-qs-us', label: 'Feed Query (us)', url: '/api/revalidate-feed/query?region=us&v=2', kind: 'json', tags: 'rev-shared, rev-qs, rev-data' },
+  { id: 'feed-control', label: 'Feed Control', url: '/api/revalidate-feed/control', kind: 'json', tags: 'rev-control (isolated)' },
+];
+
 export default function RevalidatePage({ loaderData }: Route.ComponentProps) {
   const { locale } = useLocale();
   const isZh = locale === 'zh';
@@ -56,9 +85,60 @@ export default function RevalidatePage({ loaderData }: Route.ComponentProps) {
   const [token, setToken] = useState('local-purge-token');
   const [autoProbe, setAutoProbe] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [matrixProbing, setMatrixProbing] = useState(false);
+  const [matrix, setMatrix] = useState<Record<string, MatrixSnapshot>>({});
   const [logs, setLogs] = useState<ActionRecord[]>([]);
 
   const latest = logs[0] ?? null;
+
+  const probeAllNodes = useCallback(async () => {
+    setMatrixProbing(true);
+    try {
+      const entries = await Promise.all(
+        MATRIX_NODES.map(async (node) => {
+          const res = await fetch(node.url, {
+            method: 'GET',
+            cache: 'no-store',
+            credentials: 'same-origin',
+          });
+          const text = await res.text();
+          let generationId: string | null = null;
+          if (node.kind === 'json') {
+            try {
+              const parsed = JSON.parse(text) as { generationId?: string };
+              generationId = parsed.generationId ?? null;
+            } catch {
+              // ignore
+            }
+          } else {
+            generationId = text.match(/data-isr-generation-id="([^"]+)"/)?.[1] ?? null;
+          }
+          const cacheStatus =
+            [res.headers.get('x-site-cache-status'), res.headers.get('x-esa-cache')]
+              .filter(Boolean)
+              .join(' / ') || null;
+          return [
+            node.id,
+            { status: res.status, generationId, cacheStatus, age: res.headers.get('age') },
+          ] as const;
+        })
+      );
+      setMatrix((prev) => {
+        const next: Record<string, MatrixSnapshot> = {};
+        for (const [id, snap] of entries) {
+          const old = prev[id];
+          const changed =
+            old && old.generationId && snap.generationId
+              ? old.generationId !== snap.generationId
+              : null;
+          next[id] = { ...snap, changed };
+        }
+        return next;
+      });
+    } finally {
+      setMatrixProbing(false);
+    }
+  }, []);
 
   async function triggerRevalidate(
     key: string,
@@ -102,6 +182,7 @@ export default function RevalidatePage({ loaderData }: Route.ComponentProps) {
       );
       if (res.ok && autoProbe) {
         window.dispatchEvent(new Event('esa-isr-probe'));
+        void probeAllNodes();
       }
     } catch (err) {
       setLogs((prev) =>
@@ -126,22 +207,37 @@ export default function RevalidatePage({ loaderData }: Route.ComponentProps) {
 
   return (
     <div className="space-y-8">
+      <nav className="flex flex-wrap items-center gap-2 rounded-sm border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 font-mono text-xs">
+        <Link to="/revalidate" className="rounded-xs border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[var(--ink)] no-underline hover:border-[var(--accent)]">
+          /revalidate (Hub)
+        </Link>
+        <Link to="/revalidate/alpha" className="rounded-xs border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[var(--ink)] no-underline hover:border-[var(--accent)]">
+          /revalidate/alpha
+        </Link>
+        <Link to="/revalidate/beta" className="rounded-xs border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[var(--ink)] no-underline hover:border-[var(--accent)]">
+          /revalidate/beta
+        </Link>
+        <Link to="/revalidate/control" className="rounded-xs border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[var(--ink)] no-underline hover:border-[var(--accent)]">
+          /revalidate/control
+        </Link>
+      </nav>
+
       <header className="border-t-2 border-[var(--ink)] pt-5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded-xs border border-orange-200 bg-orange-50 px-2 py-0.5 font-mono text-[11px] font-medium text-orange-800">
-            ISR · 60s TTL · On-Demand Revalidate
+            ISR · 60s TTL · Complex Multi-Node Topology
           </span>
           <span className="font-mono text-xs text-[var(--ink-muted)]">
-            CDN-Cache-Control: public, max-age=60, stale-while-revalidate=120 · Cache-Tag: revalidate-demo
+            shared: rev-shared · groups: rev-group-a / rev-group-b · control: rev-control
           </span>
         </div>
         <h1 className="mt-3 text-2xl font-semibold tracking-tight text-[var(--ink)]">
-          {isZh ? '按需缓存刷新测试 (React Router 8)' : 'On-Demand Cache Revalidation (React Router 8)'}
+          {isZh ? '复杂多节点按需缓存刷新 (React Router)' : 'Complex Multi-Node Revalidation (React Router)'}
         </h1>
         <p className="mt-2 max-w-3xl text-sm leading-relaxed text-[var(--ink-secondary)]">
           {isZh
-            ? '当前路由通过标准 HTTP 响应头缓存 60 秒并标记 Cache-Tag: revalidate-demo（自动联动缓存 /revalidate 与 /revalidate.data）。点击下方按钮测试 React Router 支持的全部刷新方式：@alicloud-esa/functions 与 POST /__esa_revalidate。'
-            : 'This route is cached for 60 seconds via standard HTTP cache headers with Cache-Tag: revalidate-demo (co-caching HTML and /revalidate.data). Trigger all supported React Router invalidation methods below: @alicloud-esa/functions and POST /__esa_revalidate.'}
+            ? '覆盖共享 Tag 关联多页面、伴随 .data（Single Fetch）路由、多个缓存资源 API、带 QueryString 的 URL 变体、批量多 Tag/多 URL 刷新与对照组隔离。'
+            : 'Covers shared-tag fan-out across pages, companion .data (Single Fetch) routes, cached resource APIs, QueryString URL variants, batch multi-tag/multi-path purges, and control-group isolation.'}
         </p>
       </header>
 
@@ -160,7 +256,7 @@ export default function RevalidatePage({ loaderData }: Route.ComponentProps) {
         </div>
         <div className="rounded-sm border border-[var(--border)] bg-[var(--surface)] p-4">
           <div className="text-[11px] uppercase tracking-wider text-[var(--ink-muted)]">
-            {isZh ? '快照生成 ID' : 'Generation ID'}
+            {isZh ? '生成批次 ID' : 'Generation ID'}
           </div>
           <div className="mt-1.5 font-mono text-sm font-semibold text-[var(--accent)]">
             {loaderData.generationId}
@@ -168,16 +264,17 @@ export default function RevalidatePage({ loaderData }: Route.ComponentProps) {
         </div>
         <div className="rounded-sm border border-[var(--border)] bg-[var(--surface)] p-4">
           <div className="text-[11px] uppercase tracking-wider text-[var(--ink-muted)]">
-            {isZh ? '缓存策略' : 'Cache Policy'}
+            {isZh ? '缓存标签' : 'Hub Cache-Tag'}
           </div>
           <div className="mt-1.5 font-mono text-xs font-semibold text-[var(--ink)]">
-            60s TTL · 120s SWR · tag: {loaderData.tag}
+            {loaderData.tag}
           </div>
         </div>
       </section>
 
       <ElapsedClock
         generatedAt={loaderData.generatedAt}
+        generationId={loaderData.generationId}
         headingKey="isr.windowTitle"
         elapsedLabelKey="isr.elapsedAge"
         stateLabelKey="isr.cacheState"
@@ -186,18 +283,9 @@ export default function RevalidatePage({ loaderData }: Route.ComponentProps) {
 
       <section className="rounded-sm border border-[var(--border)] bg-[var(--surface)]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-3.5">
-          <div>
-            <h2 className="m-0 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-              {isZh
-                ? '按需刷新控制台（覆盖 React Router 全部刷新方式）'
-                : 'On-Demand Revalidation Workbench (All React Router Methods)'}
-            </h2>
-            <p className="mt-1 mb-0 text-xs text-[var(--ink-secondary)]">
-              {isZh
-                ? '按路径刷新 /revalidate 时会自动联动清理 /revalidate.data；开启自动探测即可在下方立即看到新快照 ID 与 Age 重置。'
-                : 'Invalidating path /revalidate automatically co-invalidates /revalidate.data; auto-probe verifies the new Snapshot ID and refreshed Age.'}
-            </p>
-          </div>
+          <h2 className="m-0 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+            {isZh ? '多节点拓扑与刷新控制台' : 'Multi-Node Topology & Revalidation Workbench'}
+          </h2>
           <div className="flex items-center gap-2.5">
             <label className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-xs text-[var(--ink-secondary)]">
               <input
@@ -206,130 +294,206 @@ export default function RevalidatePage({ loaderData }: Route.ComponentProps) {
                 onChange={(e) => setAutoProbe(e.target.checked)}
                 className="accent-[var(--accent)]"
               />
-              {isZh ? '刷新后自动探测' : 'Auto-probe'}
+              {isZh ? '自动探测' : 'Auto-probe'}
             </label>
             <button
               type="button"
-              onClick={() => window.location.reload()}
-              className="cursor-pointer rounded-sm border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 font-mono text-xs font-medium text-[var(--ink)] transition-colors hover:border-[var(--ink)]"
+              disabled={matrixProbing}
+              onClick={() => void probeAllNodes()}
+              className="cursor-pointer rounded-sm bg-[var(--accent)] px-3 py-1.5 font-mono text-xs font-medium text-white disabled:opacity-50"
             >
-              {isZh ? '刷新当前页面' : 'Reload Page'}
+              {matrixProbing ? '...' : isZh ? '探测全部 11 个节点' : 'Probe All 11 Nodes'}
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="cursor-pointer rounded-sm border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 font-mono text-xs font-medium text-[var(--ink)]"
+            >
+              {isZh ? '刷新页面' : 'Reload'}
             </button>
           </div>
         </div>
 
+        <div className="border-b border-[var(--border)] px-5 py-4 overflow-x-auto">
+          <table className="w-full border-collapse text-left font-mono text-[11px]">
+            <thead>
+              <tr className="border-b border-[var(--border)] text-[var(--ink-muted)]">
+                <th className="py-1.5 pr-3">Node</th>
+                <th className="py-1.5 pr-3">URL</th>
+                <th className="py-1.5 pr-3">Tags</th>
+                <th className="py-1.5 pr-3">Snapshot ID</th>
+                <th className="py-1.5 pr-3">Cache / Age</th>
+                <th className="py-1.5 text-right">Delta</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border)] text-[var(--ink-secondary)]">
+              {MATRIX_NODES.map((node) => {
+                const snap = matrix[node.id];
+                return (
+                  <tr key={node.id}>
+                    <td className="whitespace-nowrap py-1.5 pr-3 font-semibold text-[var(--ink)]">
+                      {node.label}
+                    </td>
+                    <td className="whitespace-nowrap py-1.5 pr-3">{node.url}</td>
+                    <td className="py-1.5 pr-3 text-[10px] text-[var(--ink-muted)]">{node.tags}</td>
+                    <td className="whitespace-nowrap py-1.5 pr-3 font-semibold text-[var(--accent)]">
+                      {snap?.generationId ?? '--'}
+                    </td>
+                    <td className="whitespace-nowrap py-1.5 pr-3">
+                      {snap ? `${snap.cacheStatus ?? '--'} / ${snap.age ?? '--'}s` : '--'}
+                    </td>
+                    <td className="whitespace-nowrap py-1.5 text-right">
+                      {snap?.changed === true ? (
+                        <span className="rounded-xs bg-emerald-50 px-1.5 py-0.5 font-semibold text-emerald-700">
+                          REFRESHED
+                        </span>
+                      ) : snap?.changed === false ? (
+                        <span className="text-[var(--ink-muted)]">UNCHANGED</span>
+                      ) : (
+                        '--'
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
         <div className="grid gap-4 p-5 md:grid-cols-2">
-          {/* 1. @alicloud-esa/functions */}
           <div className="flex flex-col justify-between rounded-sm border border-[var(--border)] bg-[var(--bg)] p-4">
-            <div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="rounded-xs border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-800">
-                  1 · @alicloud-esa/functions
-                </span>
-                <span className="font-mono text-[11px] text-[var(--ink-muted)]">
-                  POST /api/revalidate/functions
-                </span>
-              </div>
-              <p className="mt-2.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
-                {isZh
-                  ? '在 React Router Resource Route action 中调用 revalidateByTag / revalidateByPath，按路径刷新时自动联动失效 /revalidate.data。'
-                  : 'Calls revalidateByTag / revalidateByPath inside a React Router Resource Route action; path invalidation also purges /revalidate.data.'}
-              </p>
-            </div>
-            <div className="mt-4 flex flex-col gap-2">
+            <span className="w-fit rounded-xs border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-800">
+              1 · @alicloud-esa/functions
+            </span>
+            <div className="mt-3 flex flex-col gap-2">
               <button
                 type="button"
                 disabled={busyKey !== null}
                 onClick={() =>
                   void triggerRevalidate(
-                    'fn-tag',
-                    "@alicloud-esa/functions · revalidateByTag('revalidate-demo')",
+                    'fn-group-a',
+                    'revalidateByTag(rev-group-a)',
                     '/api/revalidate/functions',
-                    { mode: 'tag', tag: DEMO_TAG }
+                    { mode: 'tag', tag: 'rev-group-a' }
                   )
                 }
-                className="w-full cursor-pointer rounded-sm bg-emerald-700 px-3 py-2 text-left font-mono text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="w-full cursor-pointer rounded-sm bg-emerald-700 px-3 py-1.5 text-left font-mono text-xs font-medium text-white disabled:opacity-50"
               >
-                {busyKey === 'fn-tag' ? '...' : `revalidateByTag('${DEMO_TAG}')`}
+                revalidateByTag(&apos;rev-group-a&apos;) [Group A]
               </button>
               <button
                 type="button"
                 disabled={busyKey !== null}
                 onClick={() =>
                   void triggerRevalidate(
-                    'fn-path',
-                    "@alicloud-esa/functions · revalidateByPath('/revalidate')",
+                    'fn-shared',
+                    'revalidateByTag(rev-shared)',
                     '/api/revalidate/functions',
-                    { mode: 'path', path: DEMO_PATH }
+                    { mode: 'tag', tag: 'rev-shared' }
                   )
                 }
-                className="w-full cursor-pointer rounded-sm border border-emerald-200 bg-emerald-50 px-3 py-2 text-left font-mono text-xs font-medium text-emerald-900 transition-colors hover:border-emerald-400 disabled:opacity-50"
+                className="w-full cursor-pointer rounded-sm bg-[var(--ink)] px-3 py-1.5 text-left font-mono text-xs font-medium text-white disabled:opacity-50"
               >
-                {busyKey === 'fn-path' ? '...' : `revalidateByPath('${DEMO_PATH}')`}
+                revalidateByTag(&apos;rev-shared&apos;) [Fan-Out All]
+              </button>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() =>
+                  void triggerRevalidate(
+                    'fn-batch-tags',
+                    'Batch Tags [rev-group-a, rev-group-b]',
+                    '/api/revalidate/functions',
+                    { mode: 'tag', tags: ['rev-group-a', 'rev-group-b'] }
+                  )
+                }
+                className="w-full cursor-pointer rounded-sm border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-left font-mono text-xs font-medium text-emerald-900 disabled:opacity-50"
+              >
+                Batch Tags: [&apos;rev-group-a&apos;, &apos;rev-group-b&apos;]
+              </button>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() =>
+                  void triggerRevalidate(
+                    'fn-batch-paths',
+                    'Batch Paths [alpha, beta, catalog]',
+                    '/api/revalidate/functions',
+                    {
+                      mode: 'path',
+                      paths: ['/revalidate/alpha', '/revalidate/beta', '/api/revalidate-feed/catalog'],
+                    }
+                  )
+                }
+                className="w-full cursor-pointer rounded-sm border border-emerald-200 bg-white px-3 py-1.5 text-left font-mono text-xs font-medium text-emerald-900 disabled:opacity-50"
+              >
+                Batch Paths: [alpha, beta, catalog]
+              </button>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() =>
+                  void triggerRevalidate(
+                    'fn-qs',
+                    'Query URL ?region=cn&v=1',
+                    '/api/revalidate/functions',
+                    { mode: 'path', path: '/api/revalidate-feed/query?region=cn&v=1' }
+                  )
+                }
+                className="w-full cursor-pointer rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-left font-mono text-xs font-medium text-[var(--ink)] disabled:opacity-50"
+              >
+                Query URL: /api/revalidate-feed/query?region=cn&amp;v=1
               </button>
             </div>
           </div>
 
-          {/* 2. POST /__esa_revalidate */}
           <div className="flex flex-col justify-between rounded-sm border border-[var(--border)] bg-[var(--bg)] p-4">
             <div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="rounded-xs border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-800">
-                  2 · POST /__esa_revalidate
-                </span>
-                <span className="font-mono text-[11px] text-[var(--ink-muted)]">
-                  Built-in Endpoint
-                </span>
-              </div>
-              <p className="mt-2.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
-                {isZh
-                  ? '直接请求 esa-pcg-cli Vite/React Router 运行时挂载的 POST /__esa_revalidate 端点，携带 x-revalidate-token 请求头。'
-                  : 'Directly calls the POST /__esa_revalidate endpoint mounted by the ESA Vite/React Router runtime with x-revalidate-token.'}
-              </p>
+              <span className="rounded-xs border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-800">
+                2 · POST /__esa_revalidate
+              </span>
               <label className="mt-3 block">
-                <span className="block font-mono text-[11px] text-[var(--ink-muted)]">
-                  x-revalidate-token (ESA_REVALIDATE_TOKEN)
-                </span>
+                <span className="font-mono text-[11px] text-[var(--ink-muted)]">x-revalidate-token</span>
                 <input
                   type="text"
                   value={token}
                   onChange={(e) => setToken(e.target.value)}
-                  className="mt-1 w-full rounded-sm border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
+                  className="mt-1 w-full rounded-sm border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 font-mono text-xs text-[var(--ink)]"
                 />
               </label>
             </div>
-            <div className="mt-4 flex flex-col gap-2">
+            <div className="mt-3 flex flex-col gap-2">
               <button
                 type="button"
                 disabled={busyKey !== null}
                 onClick={() =>
                   void triggerRevalidate(
-                    'ep-tag',
-                    "POST /__esa_revalidate · { tags: ['revalidate-demo'] }",
+                    'ep-batch-tags',
+                    '/__esa_revalidate { tags: [rev-group-a, rev-group-b] }',
                     '/__esa_revalidate',
-                    { tags: [DEMO_TAG] },
+                    { tags: ['rev-group-a', 'rev-group-b'] },
                     { 'x-revalidate-token': token }
                   )
                 }
-                className="w-full cursor-pointer rounded-sm bg-[var(--ink)] px-3 py-2 text-left font-mono text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="w-full cursor-pointer rounded-sm bg-amber-700 px-3 py-1.5 text-left font-mono text-xs font-medium text-white disabled:opacity-50"
               >
-                {busyKey === 'ep-tag' ? '...' : `POST /__esa_revalidate { tags: ['${DEMO_TAG}'] }`}
+                &#123; tags: [&apos;rev-group-a&apos;, &apos;rev-group-b&apos;] &#125;
               </button>
               <button
                 type="button"
                 disabled={busyKey !== null}
                 onClick={() =>
                   void triggerRevalidate(
-                    'ep-path',
-                    "POST /__esa_revalidate · { paths: ['/revalidate'] }",
+                    'ep-batch-paths',
+                    '/__esa_revalidate { paths: [alpha, beta] }',
                     '/__esa_revalidate',
-                    { paths: [DEMO_PATH] },
+                    { paths: ['/revalidate/alpha', '/revalidate/beta'] },
                     { 'x-revalidate-token': token }
                   )
                 }
-                className="w-full cursor-pointer rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-left font-mono text-xs font-medium text-[var(--ink)] transition-colors hover:border-[var(--ink)] disabled:opacity-50"
+                className="w-full cursor-pointer rounded-sm border border-amber-200 bg-amber-50 px-3 py-1.5 text-left font-mono text-xs font-medium text-amber-900 disabled:opacity-50"
               >
-                {busyKey === 'ep-path' ? '...' : `POST /__esa_revalidate { paths: ['${DEMO_PATH}'] }`}
+                &#123; paths: [&apos;/revalidate/alpha&apos;, &apos;/revalidate/beta&apos;] &#125;
               </button>
             </div>
           </div>
@@ -337,48 +501,12 @@ export default function RevalidatePage({ loaderData }: Route.ComponentProps) {
 
         {latest && (
           <div className="border-t border-[var(--border)] px-5 py-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
-                <span
-                  className={`rounded-xs border px-1.5 py-0.5 text-[11px] font-semibold ${
-                    latest.ok
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                      : 'border-red-200 bg-red-50 text-red-800'
-                  }`}
-                >
-                  HTTP {latest.status || 'ERR'}
-                </span>
-                <strong className="text-[var(--ink)]">{latest.label}</strong>
-                <span className="text-[var(--ink-muted)]">
-                  ({latest.endpoint} · {latest.latencyMs} ms)
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setLogs([])}
-                className="cursor-pointer font-mono text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink)]"
-              >
-                {isZh ? '清空日志' : 'Clear log'}
-              </button>
+            <div className="font-mono text-xs font-semibold text-[var(--ink)]">
+              HTTP {latest.status} · {latest.label} ({latest.latencyMs} ms)
             </div>
-            <pre className="mt-2.5 mb-0 overflow-x-auto rounded-sm border border-[var(--border)] bg-[var(--bg)] p-3 font-mono text-[11px] leading-relaxed text-[var(--ink)]">
+            <pre className="mt-2 overflow-x-auto rounded-sm border border-[var(--border)] bg-[var(--bg)] p-3 font-mono text-[11px]">
               {JSON.stringify(latest.payload, null, 2)}
             </pre>
-            {logs.length > 1 && (
-              <div className="mt-3 space-y-1 font-mono text-[11px] text-[var(--ink-muted)]">
-                {logs.slice(1).map((item) => (
-                  <div key={item.id} className="flex flex-wrap items-center gap-2">
-                    <span>#{item.id}</span>
-                    <span>{item.at.slice(11, 23)}</span>
-                    <span className={item.ok ? 'text-emerald-700' : 'text-red-700'}>
-                      {item.status || 'ERR'}
-                    </span>
-                    <span className="text-[var(--ink-secondary)]">{item.label}</span>
-                    <span>{item.latencyMs} ms</span>
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
         )}
       </section>
